@@ -397,7 +397,7 @@ var confirmDeleteId = null;
 var importOpen = false;
 
 function emptyDraft(kind){
-  return { id:null, kind:kind, prompt:"", artist:"", previewUrl:"",
+  return { id:null, kind:kind, prompt:"", artist:"", previewUrl:"", deezerId:0,
     snippetStart:0, snippetSeconds:8, options:["","","",""], correctIndex:0,
     explanation:"", enabled:true };
 }
@@ -509,7 +509,7 @@ function bindHostSetup(){
       if (act === "edit"){
         var q = bank[idx];
         editingDraft = { id:q.id, kind:q.kind, prompt:q.prompt, artist:q.artist,
-          previewUrl:q.previewUrl, snippetStart:q.snippetStart, snippetSeconds:q.snippetSeconds,
+          previewUrl:q.previewUrl, deezerId:q.deezerId || 0, snippetStart:q.snippetStart, snippetSeconds:q.snippetSeconds,
           options:q.options.slice(), correctIndex:q.correctIndex, explanation:q.explanation, enabled:q.enabled };
       } else if (act === "up" && idx > 0){
         var t = bank[idx-1]; bank[idx-1] = bank[idx]; bank[idx] = t;
@@ -561,7 +561,7 @@ function importBank(){
     bank = qs.map(function(q){
       return { id: uid(), kind: q.kind === "song" ? "song" : "text",
         prompt: String(q.prompt || ""), artist: String(q.artist || ""),
-        previewUrl: String(q.previewUrl || ""),
+        previewUrl: String(q.previewUrl || ""), deezerId: Number(q.deezerId) || 0,
         snippetStart: Math.max(0, Math.min(25, Number(q.snippetStart) || 0)),
         snippetSeconds: Math.max(1, Math.min(30, Number(q.snippetSeconds) || 8)),
         options: [0,1,2,3].map(function(i){ return String((q.options || [])[i] || ""); }),
@@ -584,7 +584,7 @@ function editorHTML(d){
     '<div class="topbar"><h2>' + (d.id ? "編輯" : "新增") + (d.kind === "song" ? "歌曲題 🎵" : "文字題 📝") + "</h2>" +
     '<button type="button" class="mini-btn" id="ed-cancel">取消</button></div>';
   if (d.kind === "song"){
-    html += '<div class="field"><label for="song-search">搜尋歌曲（Apple Music 試聽）</label>' +
+    html += '<div class="field"><label for="song-search">搜尋歌曲（試聽片段）</label>' +
       '<div style="display:flex;gap:8px"><input class="input" id="song-search" style="flex:1;min-width:0" ' +
       'placeholder="歌名＋歌手，例如：聖誕星 周杰倫" autocomplete="off">' +
       '<button type="button" class="btn btn-gold" id="song-search-btn" style="flex:none">搜尋</button></div></div>' +
@@ -635,7 +635,9 @@ function readDraftFromForm(){
   });
   if (d.kind === "song"){
     d.artist = document.getElementById("q-artist").value;
-    d.previewUrl = document.getElementById("q-url").value.trim();
+    var newUrl = document.getElementById("q-url").value.trim();
+    if (newUrl !== d.previewUrl) d.deezerId = 0; // 自己貼的連結就不再自動更新
+    d.previewUrl = newUrl;
     d.snippetStart = Number(document.getElementById("q-start").value);
     d.snippetSeconds = Number(document.getElementById("q-seconds").value);
   }
@@ -666,7 +668,7 @@ function bindEditor(){
       var term = searchInput.value.trim();
       if (!term) return;
       searchBtn.disabled = true; searchBtn.textContent = "搜尋中";
-      searchItunes(term).then(function(tracks){
+      searchSongs(term).then(function(tracks){
         searchTracks = tracks;
         renderTracks();
         if (tracks.length === 0){
@@ -685,8 +687,8 @@ function bindEditor(){
       var cur = readDraftFromForm();
       var btn = document.getElementById("ed-preview");
       if (audioPlaying){ stopAudio(); btn.textContent = "▶ 試聽出題片段"; return; }
-      if (!cur.previewUrl){ editorError = "先選一首歌或貼音檔連結才能試聽。"; showHostSetup(); return; }
-      playAudio(cur.previewUrl, cur.snippetStart, cur.snippetSeconds, function(){
+      if (!cur.previewUrl && !cur.deezerId){ editorError = "先選一首歌或貼音檔連結才能試聽。"; showHostSetup(); return; }
+      playQuestionAudio(cur, cur.snippetSeconds, function(){
         var b = document.getElementById("ed-preview");
         if (b) b.textContent = audioPlaying ? "⏹ 停止試聽" : "▶ 試聽出題片段";
       });
@@ -701,11 +703,12 @@ function bindEditor(){
     if (cur.options.some(function(o){ return !o.trim(); })){
       editorError = "四個選項都要填。"; showHostSetup(); return;
     }
-    if (cur.kind === "song" && !cur.previewUrl){
+    if (cur.kind === "song" && !cur.previewUrl && !cur.deezerId){
       editorError = "歌曲題需要音檔：搜尋選一首，或自己貼音檔連結。"; showHostSetup(); return;
     }
     var saved = { id: cur.id || uid(), kind: cur.kind, prompt: cur.prompt.trim(),
-      artist: cur.artist.trim(), previewUrl: cur.previewUrl,
+      artist: cur.artist.trim(), previewUrl: cur.previewUrl, deezerId: cur.deezerId || 0,
+      previewFetchedAt: cur.previewFetchedAt || 0,
       snippetStart: cur.snippetStart, snippetSeconds: cur.snippetSeconds,
       options: cur.options.map(function(o){ return o.trim(); }),
       correctIndex: cur.correctIndex, explanation: cur.explanation.trim(),
@@ -717,9 +720,16 @@ function bindEditor(){
     showHostSetup();
   });
 }
+var searchTermUsed = "";
+function hasCJK(s){ return /[\u3400-\u9fff]/.test(String(s || "")); }
 function renderTracks(){
   var d = editingDraft;
-  var html = '<div style="display:grid;gap:8px">';
+  var html = "";
+  if (searchTracks.length && searchTracks[0].source === "deezer"){
+    html += '<p class="small dim" style="margin:0 0 8px;line-height:1.6">這台裝置連不上 Apple 搜尋，已改用 Deezer 結果。' +
+      "中文歌的歌名可能顯示英文，選好後歌名欄會先帶你搜尋打的中文，可以再自己改。</p>";
+  }
+  html += '<div style="display:grid;gap:8px">';
   searchTracks.forEach(function(t, i){
     html += '<div class="track' + (d && d.previewUrl === t.previewUrl ? " chosen" : "") + '">' +
       '<div class="info"><div class="t-name">' + esc(t.trackName) + '</div>' +
@@ -741,9 +751,18 @@ function renderTracks(){
       if (!t) return;
       readDraftFromForm();
       var title = t.trackName.replace(/\s*\(feat\..*\)\s*/i, "").trim();
+      var artist = t.artistName;
+      if (t.source === "deezer" && !hasCJK(title)){
+        // Deezer 的中文歌常只有英文名，先用搜尋打的「歌名 歌手」帶入，之後可改
+        var parts = searchTermUsed.split(/\s+/).filter(Boolean);
+        if (parts[0] && hasCJK(parts[0])) title = parts[0];
+        if (parts[1] && hasCJK(parts[1])) artist = parts[1];
+      }
       editingDraft.prompt = title;
-      editingDraft.artist = t.artistName;
+      editingDraft.artist = artist;
       editingDraft.previewUrl = t.previewUrl;
+      editingDraft.deezerId = t.deezerId || 0;
+      editingDraft.previewFetchedAt = Date.now();
       editingDraft.options[editingDraft.correctIndex] = title;
       showHostSetup();
       var ed = document.getElementById("editor");
@@ -751,23 +770,100 @@ function renderTracks(){
     });
   });
 }
+/* 歌曲搜尋：先用 Apple（中文歌名準、試聽連結不會過期）。
+   但 Apple 會把 iPhone/iPad 的搜尋請求轉去 musics://，fetch 直接失敗，
+   所以失敗或搜不到時自動改用 Deezer（JSONP，不受同源限制）。
+   Deezer 試聽連結約 15 分鐘過期，題目會記 deezerId，播放前自動換新連結。 */
+function searchSongs(term){
+  searchTermUsed = term;
+  return searchItunes(term).then(function(tracks){
+    if (tracks.length) return tracks;
+    return searchDeezer(term);
+  }, function(){
+    return searchDeezer(term);
+  });
+}
 function searchItunes(term){
   var url = "https://itunes.apple.com/search?term=" + encodeURIComponent(term) +
     "&media=music&entity=song&limit=12&country=TW";
-  return fetch(url).then(function(res){
+  var opts = {};
+  var timer = null;
+  if (typeof AbortController !== "undefined"){
+    var ctrl = new AbortController();
+    opts.signal = ctrl.signal;
+    timer = setTimeout(function(){ ctrl.abort(); }, 8000);
+  }
+  return fetch(url, opts).then(function(res){
+    if (timer) clearTimeout(timer);
     if (!res.ok) throw new Error("search failed");
     return res.json();
   }).then(function(data){
     return (data.results || []).filter(function(r){ return r.trackName && r.previewUrl; })
       .map(function(r){
         return { trackName:r.trackName, artistName:r.artistName || "",
-          collectionName:r.collectionName || "", previewUrl:r.previewUrl };
+          collectionName:r.collectionName || "", previewUrl:r.previewUrl,
+          deezerId:0, source:"apple" };
       });
   });
 }
-function shuffledQuestion(kind, prompt, artist, previewUrl, correct, distractors, explanation){
+var jsonpSeq = 0;
+function jsonp(url){
+  return new Promise(function(resolve, reject){
+    var cb = "__jsonpCb" + (++jsonpSeq);
+    var script = document.createElement("script");
+    var timer = setTimeout(function(){ cleanup(); reject(new Error("timeout")); }, 12000);
+    function cleanup(){
+      clearTimeout(timer);
+      try{ delete window[cb]; }catch(e){ window[cb] = undefined; }
+      if (script.parentNode) script.parentNode.removeChild(script);
+    }
+    window[cb] = function(data){ cleanup(); resolve(data); };
+    script.onerror = function(){ cleanup(); reject(new Error("load failed")); };
+    script.src = url + (url.indexOf("?") >= 0 ? "&" : "?") +
+      "output=jsonp&callback=" + cb;
+    document.head.appendChild(script);
+  });
+}
+function searchDeezer(term){
+  var url = "https://api.deezer.com/search?q=" + encodeURIComponent(term) + "&limit=12";
+  return jsonp(url).then(function(data){
+    return ((data && data.data) || []).filter(function(r){ return r.title && r.preview; })
+      .map(function(r){
+        return { trackName:r.title,
+          artistName:(r.artist && r.artist.name) || "",
+          collectionName:(r.album && r.album.title) || "",
+          previewUrl:r.preview, deezerId:r.id || 0, source:"deezer" };
+      });
+  });
+}
+function refreshDeezerPreview(q){
+  if (!q || !q.deezerId) return Promise.resolve(false);
+  return jsonp("https://api.deezer.com/track/" + encodeURIComponent(q.deezerId))
+    .then(function(data){
+      if (data && data.preview){
+        q.previewUrl = data.preview;
+        q.previewFetchedAt = Date.now();
+        return true;
+      }
+      return false;
+    }).catch(function(){ return false; });
+}
+/* 播放題目音檔：Deezer 連結快過期時先換新再播，其餘直接播 */
+function playQuestionAudio(q, seconds, onChange){
+  if (!q) return;
+  var stale = q.deezerId && (Date.now() - (q.previewFetchedAt || 0) > 10 * 60 * 1000);
+  if (!stale){
+    playAudio(q.previewUrl, q.snippetStart, seconds, onChange);
+    return;
+  }
+  refreshDeezerPreview(q).then(function(){
+    playAudio(q.previewUrl, q.snippetStart, seconds, onChange);
+  });
+}
+function shuffledQuestion(kind, prompt, artist, previewUrl, correct, distractors, explanation, deezerId){
   var options = shuffle([correct].concat(distractors));
   return { id: uid(), kind:kind, prompt:prompt, artist:artist || "", previewUrl:previewUrl || "",
+    deezerId: deezerId || 0, previewFetchedAt: Date.now(),
     snippetStart:0, snippetSeconds:8, options:options, correctIndex:options.indexOf(correct),
     explanation:explanation || "", enabled:true };
 }
@@ -783,12 +879,13 @@ function addSamples(){
   var chain = Promise.resolve();
   samples.forEach(function(s){
     chain = chain.then(function(){
-      return searchItunes(s.term).then(function(tracks){
+      return searchSongs(s.term).then(function(tracks){
         var track = tracks.filter(function(t){ return t.trackName.indexOf(s.match) >= 0; })[0] || tracks[0];
         if (!track) return;
         var title = track.trackName.replace(/\s*\(feat\..*\)\s*/i, "").trim();
+        if (!hasCJK(title) && hasCJK(s.match)) title = s.match;
         bank.push(shuffledQuestion("song", title, track.artistName, track.previewUrl, title,
-          s.distractors, "範例題，正式玩之前記得刪掉或換成你自己的歌。"));
+          s.distractors, "範例題，正式玩之前記得刪掉或換成你自己的歌。", track.deezerId));
         added++;
       }).catch(function(){});
     });
@@ -814,9 +911,12 @@ function hostCreateRoom(){
   }
   var questions = bank.filter(function(q){ return q.enabled; }).map(function(q){
     return { kind:q.kind, prompt:q.prompt, artist:q.artist, previewUrl:q.previewUrl,
+      deezerId:q.deezerId || 0, previewFetchedAt:q.previewFetchedAt || 0,
       snippetStart:q.snippetStart, snippetSeconds:q.snippetSeconds,
       options:q.options.slice(), correctIndex:q.correctIndex, explanation:q.explanation };
   });
+  // Deezer 試聽連結會過期，開房時先全部換新，出題時就不必等
+  questions.forEach(function(q){ if (q.deezerId) refreshDeezerPreview(q); });
   if (questions.length === 0) return;
   host = { peer:null, code:"", status:"lobby", questions:questions, currentIndex:-1,
     questionStartedAt:0, players:new Map(), conns:new Map(), answers:new Map(),
@@ -1009,8 +1109,8 @@ function hostStartQuestion(idx){
   hostBroadcast();
   renderHostRoom();
   var q = host.questions[idx];
-  if (q.kind === "song" && q.previewUrl){
-    playAudio(q.previewUrl, q.snippetStart, q.snippetSeconds, refreshHostAudioBtn);
+  if (q.kind === "song" && (q.previewUrl || q.deezerId)){
+    playQuestionAudio(q, q.snippetSeconds, refreshHostAudioBtn);
   }
   hostScheduleBots();
   if (host.tickTimer) clearInterval(host.tickTimer);
@@ -1042,8 +1142,8 @@ function hostReveal(){
   hostBroadcast();
   renderHostRoom();
   var q = host.questions[host.currentIndex];
-  if (q && q.kind === "song" && q.previewUrl){
-    playAudio(q.previewUrl, q.snippetStart, 20, refreshHostAudioBtn);
+  if (q && q.kind === "song" && (q.previewUrl || q.deezerId)){
+    playQuestionAudio(q, 20, refreshHostAudioBtn);
   }
 }
 function hostNext(){
@@ -1263,8 +1363,8 @@ function bindHostRoom(){
     var q = host.questions[host.currentIndex];
     if (!q) return;
     if (audioPlaying){ stopAudio(); refreshHostAudioBtn(); return; }
-    if (host.status === "reveal") playAudio(q.previewUrl, q.snippetStart, 20, refreshHostAudioBtn);
-    else playAudio(q.previewUrl, q.snippetStart, q.snippetSeconds, refreshHostAudioBtn);
+    if (host.status === "reveal") playQuestionAudio(q, 20, refreshHostAudioBtn);
+    else playQuestionAudio(q, q.snippetSeconds, refreshHostAudioBtn);
   });
   document.querySelectorAll("[data-kick]").forEach(function(btn){
     btn.addEventListener("click", function(){ hostKick(btn.getAttribute("data-kick")); });
