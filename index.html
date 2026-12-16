@@ -203,6 +203,15 @@
     opacity:.02; pointer-events:none; z-index:0; overflow:hidden}
   details.search-alt{border:1px solid var(--border); border-radius:14px; padding:12px 14px}
   details.search-alt summary{font-weight:700; color:var(--dim); cursor:pointer; min-height:2.2rem; display:flex; align-items:center}
+  .answer-list{list-style:none;margin:16px 0 0;padding:0;display:grid;gap:8px;text-align:left}
+  .answer-list li{display:flex;align-items:center;gap:10px;background:var(--surface);
+    border:1px solid var(--border);border-radius:16px;padding:11px 14px;flex-wrap:wrap}
+  .answer-list li.ok{border-color:var(--gold)}
+  .answer-list li.no{opacity:.75}
+  .answer-list .who{font-weight:900;flex:none}
+  .answer-list .what{flex:1;min-width:120px;overflow-wrap:anywhere}
+  .answer-list .pts{font-weight:900;color:var(--gold);font-variant-numeric:tabular-nums;flex:none}
+  .correct-answer{font-size:clamp(1.5rem,6vw,2.1rem);font-weight:900;color:var(--gold);line-height:1.4;overflow-wrap:anywhere}
   .mt-8{margin-top:8px}.mt-14{margin-top:14px}.mt-20{margin-top:20px}.mt-28{margin-top:28px}
   .mb-12{margin-bottom:12px}
 </style>
@@ -405,35 +414,48 @@ function fetchYouTubeTitle(id){
     });
 }
 function hasPlayable(q){ return !!(q && (q.youtubeId || q.previewUrl || q.deezerId)); }
+/* 問答題判分：忽略大小寫、空白和標點；打「歌手＋歌名」這種包含正解的也算對。
+   錯字之類的近似答案由主持人在公布後手動改判。 */
+function normalizeAnswer(text){
+  return String(text || "").normalize("NFKC").toLowerCase()
+    .replace(/[\s\p{P}\p{S}]/gu, "");
+}
+function answerCandidates(q){
+  var list = [];
+  if (q.answer) list.push(q.answer);
+  if (q.kind === "song" && q.prompt && q.prompt !== q.answer) list.push(q.prompt);
+  (q.aliases || []).forEach(function(a){ if (a) list.push(a); });
+  return list;
+}
+function isCorrectAnswer(text, q){
+  var n = normalizeAnswer(text);
+  if (!n) return false;
+  return answerCandidates(q).some(function(c){
+    var cn = normalizeAnswer(c);
+    if (!cn) return false;
+    if (n === cn) return true;
+    return cn.length >= 2 && n.indexOf(cn) >= 0 && n.length <= cn.length + 8;
+  });
+}
+function answersListHTML(rows, hostMode){
+  if (!rows || rows.length === 0) return "";
+  var html = '<ul class="answer-list">';
+  rows.forEach(function(r){
+    html += '<li class="' + (r.answered ? (r.correct ? "ok" : "no") : "no") + '">' +
+      '<span aria-hidden="true">' + esc(r.emoji) + '</span>' +
+      '<span class="who">' + esc(r.nickname) + "</span>" +
+      '<span class="what">' + (r.answered ? esc(r.text) : '<span class="dim">（沒作答）</span>') + "</span>" +
+      (r.answered ? '<span aria-hidden="true">' + (r.correct ? "✅" : "❌") + "</span>" : "") +
+      '<span class="pts">' + (r.points > 0 ? "+" + r.points : "0") + "</span>" +
+      (hostMode && r.answered
+        ? '<button type="button" class="mini-btn" data-flip="' + esc(r.token) + '">' +
+          (r.correct ? "改判答錯" : "改判答對") + "</button>" : "") +
+      "</li>";
+  });
+  return html + "</ul>";
+}
 
 /* ---------- 共用畫面片段 ---------- */
-function optionsHTML(options, correctIndex, distribution, myChoice, clickable){
-  var total = (distribution || []).reduce(function(a,b){ return a+b; }, 0);
-  var revealed = correctIndex >= 0;
-  var html = '<div class="options">';
-  options.forEach(function(opt, i){
-    var st = OPTION_STYLES[i];
-    var isCorrect = correctIndex === i;
-    var count = distribution ? (distribution[i] || 0) : 0;
-    var pct = total > 0 ? Math.round(count / total * 100) : 0;
-    var cls = "option" + (revealed && !isCorrect ? " dimmed" : "") +
-      (revealed && isCorrect ? " correct" : "") +
-      (!revealed && myChoice === i ? " picked" : "");
-    var inner =
-      (revealed && distribution ? '<span class="fill" style="width:' + pct + '%"></span>' : "") +
-      '<span class="shape" aria-hidden="true">' + (revealed && isCorrect ? "✓" : st.shape) + "</span>" +
-      '<span class="text">' + esc(opt) +
-        (myChoice === i ? '<span class="mine">你選的</span>' : "") + "</span>" +
-      (revealed && distribution ? '<span class="dist">' + count + " 人 · " + pct + "%</span>" : "");
-    if (clickable){
-      html += '<button type="button" class="' + cls + '" style="background:' + st.bg + '"' +
-        ' data-answer="' + i + '" aria-label="選項 ' + st.label + "：" + esc(opt) + '">' + inner + "</button>";
-    } else {
-      html += '<div class="' + cls + '" style="background:' + st.bg + '">' + inner + "</div>";
-    }
-  });
-  return html + "</div>";
-}
 function leaderboardHTML(players, highlightId, limit){
   var rows = limit ? players.slice(0, limit) : players;
   var medals = ["🥇","🥈","🥉"];
@@ -523,12 +545,13 @@ function showHome(){
         '<span class="sub">出題、開房間、控制全場節奏（歌曲由你決定）</span></button>' +
     "</div>" +
     '<div class="card howto"><h2>怎麼玩</h2><ul>' +
-      "<li>🎵 歌曲題：主持畫面播一小段旋律，猜是哪首歌。</li>" +
-      "<li>📝 文字題：主持人出的任何題目，選出正確答案。</li>" +
+      "<li>🎵 歌曲題：主持畫面播一小段旋律，在手機上打字打出歌名。</li>" +
+      "<li>📝 文字題：主持人出的任何題目，打字打出答案（沒有選項可以猜）。</li>" +
+      "<li>✏️ 打錯字不用怕：公布答案後主持人可以改判，判對一樣有分。</li>" +
       "<li>⚡ 答對拿 500–1000 分，越快越多；連續答對有連擊加成，最快答對再加 200。</li>" +
       "<li>🎁 最後一題分數加倍，落後也有機會逆轉；最終排行就是挑禮物的順序。</li>" +
     "</ul></div>" +
-    '<p class="small dim center mt-20">主持人把這個頁面的連結傳給大家，大家點連結進來、選「我是玩家」輸入房號就能玩。（片段版 v5）</p>'
+    '<p class="small dim center mt-20">主持人把這個頁面的連結傳給大家，大家點連結進來、選「我是玩家」輸入房號就能玩。（問答版 v6）</p>'
   );
   document.getElementById("go-join").addEventListener("click", showJoin);
   document.getElementById("go-host").addEventListener("click", showHostSetup);
@@ -544,7 +567,8 @@ var importOpen = false;
 
 function emptyDraft(kind){
   return { id:null, kind:kind, prompt:"", artist:"", previewUrl:"", deezerId:0, youtubeId:"", sourceUrl:"", linkNote:"",
-    snippetStart:0, snippetSeconds:8, options:["","","",""], correctIndex:0,
+    localFile:false, fileName:"",
+    snippetStart:0, snippetSeconds:8, answer:"", aliasesText:"",
     explanation:"", enabled:true };
 }
 function showHostSetup(){
@@ -552,6 +576,9 @@ function showHostSetup(){
   ensureYT(); // 先把 YouTube 播放器準備好，出題點擊時才能直接播
   stopCountdown();
   var enabledCount = bank.filter(function(q){ return q.enabled; }).length;
+  var unplayableCount = bank.filter(function(q){
+    return q.enabled && q.kind === "song" && !hasPlayable(q);
+  }).length;
   var html = '<button type="button" class="back-btn" id="back-home">← 回首頁</button>' +
     '<h1 class="mt-14" style="font-size:2rem;font-weight:900">主持人後台</h1>' +
     '<p class="dim small mt-8">歌曲和文字題都由你決定。題目排好之後開房間，把房號給大家。</p>';
@@ -569,9 +596,13 @@ function showHostSetup(){
       '<div class="bank-head"><span class="bank-num">' + (i + 1) + "</span><div style=\"min-width:0;flex:1\">" +
       '<div class="bank-title">' + (q.kind === "song" ? "🎵 " : "📝 ") + esc(q.prompt) +
       (q.kind === "song" && q.artist ? ' <span class="dim" style="font-weight:400">— ' + esc(q.artist) + "</span>" : "") + "</div>" +
-      '<div class="bank-sub">正解：' + esc(q.options[q.correctIndex]) +
-      (q.kind === "song" ? " · " + (q.youtubeId ? "YouTube" : q.deezerId ? "試聽片段" : "音檔") +
-        " · 播 " + q.snippetStart + " 秒起 " + q.snippetSeconds + " 秒" : "") + "</div>" +
+      '<div class="bank-sub">正解：' + esc(q.answer || q.prompt) +
+      ((q.aliases && q.aliases.length) ? "（也算對：" + esc(q.aliases.join("、")) + "）" : "") +
+      (q.kind === "song" ? " · " + (q.youtubeId ? "YouTube" : q.deezerId ? "試聽片段" : q.localFile ? "本機音檔" : "音檔") +
+        " · 播 " + q.snippetStart + " 秒起 " + q.snippetSeconds + " 秒" : "") +
+      (q.kind === "song" && !hasPlayable(q)
+        ? '<br><span style="color:#ff9d97">⚠ 還沒有可播的音檔（本機音檔不會跟著備份保存），點編輯重新上傳或貼連結</span>' : "") +
+      "</div>" +
       "</div></div>" +
       '<div class="row-btns">' +
         '<button type="button" class="mini-btn" data-bank="edit" data-id="' + q.id + '">編輯</button>' +
@@ -621,8 +652,10 @@ function showHostSetup(){
     '<label class="check-row mt-14"><input type="checkbox" id="set-double" aria-label="最後一題分數加倍"' +
       (hostSettings.doubleLast ? " checked" : "") + "><span>最後一題分數加倍（逆轉機會）</span></label>" +
     '<button type="button" class="btn btn-red btn-big btn-block mt-20" id="create-room"' +
-      (enabledCount === 0 ? " disabled" : "") + ">" +
-      (enabledCount === 0 ? "先加題目才能開房間" : "開房間（" + enabledCount + " 題）") + "</button>" +
+      (enabledCount === 0 || unplayableCount > 0 ? " disabled" : "") + ">" +
+      (enabledCount === 0 ? "先加題目才能開房間"
+        : unplayableCount > 0 ? "有 " + unplayableCount + " 首歌還沒音檔，先編輯補上"
+        : "開房間（" + enabledCount + " 題）") + "</button>" +
     '<p class="small dim mt-14" style="line-height:1.7">開房後把這個頁面的連結和房號傳給大家，他們點連結進來、選「我是玩家」輸入房號就能加入。' +
     "主持畫面就是房間主機，活動中不要關掉這個分頁；建議投到電視或接喇叭，歌曲會從主持畫面播放。</p></section>";
 
@@ -657,8 +690,11 @@ function bindHostSetup(){
       if (act === "edit"){
         var q = bank[idx];
         editingDraft = { id:q.id, kind:q.kind, prompt:q.prompt, artist:q.artist,
-          previewUrl:q.previewUrl, deezerId:q.deezerId || 0, youtubeId:q.youtubeId || "", sourceUrl:q.sourceUrl || "", linkNote:"", snippetStart:q.snippetStart, snippetSeconds:q.snippetSeconds,
-          options:q.options.slice(), correctIndex:q.correctIndex, explanation:q.explanation, enabled:q.enabled };
+          previewUrl:q.previewUrl, deezerId:q.deezerId || 0, youtubeId:q.youtubeId || "", sourceUrl:q.sourceUrl || "", linkNote:"",
+          localFile:!!q.localFile, fileName:q.fileName || "",
+          snippetStart:q.snippetStart, snippetSeconds:q.snippetSeconds,
+          answer:q.answer || q.prompt || "", aliasesText:(q.aliases || []).join("、"),
+          explanation:q.explanation, enabled:q.enabled };
       } else if (act === "up" && idx > 0){
         var t = bank[idx-1]; bank[idx-1] = bank[idx]; bank[idx] = t;
       } else if (act === "down" && idx < bank.length - 1){
@@ -691,7 +727,13 @@ function bindHostSetup(){
 }
 function exportBank(){
   if (bank.length === 0){ hostSetupError = "題庫是空的，沒有東西可以匯出。"; showHostSetup(); return; }
-  var data = JSON.stringify({ app:"xmas-song-king", version:1, questions:bank }, null, 2);
+  var exportQs = bank.map(function(q){
+    var copy = {};
+    Object.keys(q).forEach(function(k){ copy[k] = q[k]; });
+    if (copy.previewUrl && copy.previewUrl.indexOf("blob:") === 0) copy.previewUrl = "";
+    return copy;
+  });
+  var data = JSON.stringify({ app:"xmas-song-king", version:2, questions:exportQs }, null, 2);
   var blob = new Blob([data], { type:"application/json" });
   var url = URL.createObjectURL(blob);
   var a = document.createElement("a");
@@ -707,16 +749,21 @@ function importBank(){
     var qs = Array.isArray(parsed) ? parsed : parsed.questions;
     if (!Array.isArray(qs) || qs.length === 0) throw new Error("empty");
     bank = qs.map(function(q){
-      return { id: uid(), kind: q.kind === "song" ? "song" : "text",
+      var kind = q.kind === "song" ? "song" : "text";
+      var oldAnswer = (q.options && q.options[Number(q.correctIndex) || 0]) || "";
+      var preview = String(q.previewUrl || "");
+      if (preview.indexOf("blob:") === 0) preview = "";
+      return { id: uid(), kind: kind,
         prompt: String(q.prompt || ""), artist: String(q.artist || ""),
-        previewUrl: String(q.previewUrl || ""), deezerId: Number(q.deezerId) || 0,
+        previewUrl: preview, deezerId: Number(q.deezerId) || 0,
         youtubeId: String(q.youtubeId || ""), sourceUrl: String(q.sourceUrl || ""),
+        localFile: !!q.localFile, fileName: String(q.fileName || ""),
         snippetStart: Math.max(0, Math.min(3600, Number(q.snippetStart) || 0)),
         snippetSeconds: Math.max(1, Math.min(30, Number(q.snippetSeconds) || 8)),
-        options: [0,1,2,3].map(function(i){ return String((q.options || [])[i] || ""); }),
-        correctIndex: Math.max(0, Math.min(3, Number(q.correctIndex) || 0)),
+        answer: String(q.answer || oldAnswer || (kind === "song" ? q.prompt || "" : "")),
+        aliases: Array.isArray(q.aliases) ? q.aliases.map(String).filter(Boolean) : [],
         explanation: String(q.explanation || ""), enabled: q.enabled !== false };
-    }).filter(function(q){ return q.prompt && q.options.every(Boolean); });
+    }).filter(function(q){ return q.prompt && q.answer; });
     if (bank.length === 0) throw new Error("empty");
     importOpen = false; editingDraft = null; hostSetupError = "";
   }catch(e){
@@ -746,7 +793,14 @@ function editorHTML(d){
         : (d.previewUrl && !d.sourceUrl
           ? '<p class="small dim mt-8">已選好歌曲片段，要換歌就貼新連結。</p>' : "")) +
       "</div></div>" +
-      '<details class="search-alt mt-14"><summary>沒有連結？搜尋試聽片段（備用）</summary>' +
+      '<p class="notice mt-14">⚠️ YouTube 廣告說明：網頁裡嵌入的播放器沒有登入你的 YouTube 帳號，' +
+      "所以你的 Premium 不會生效，YouTube 還是可能先播廣告，這是 YouTube 的規定，網站端拿不掉。" +
+      "想完全沒廣告，用下面上傳自己手機裡的音檔，或用搜尋試聽片段。活動中廣告吃掉時間時，主持畫面有「延長 10 秒」可以補回來。</p>" +
+      '<div class="field"><label for="q-file">或上傳自己手機裡的音檔（完全沒廣告）</label>' +
+      '<input class="input" id="q-file" type="file" accept="audio/*,.mp3,.m4a,.wav,.aac" aria-label="上傳音檔">' +
+      '<p class="small dim mt-8" style="line-height:1.65">從檔案 App 選 mp3／m4a。檔案只存在這個分頁裡播放，' +
+      "匯出備份不會保存檔案；活動當天如果重開頁面，這首要重新上傳一次。</p></div>" +
+      '<details class="search-alt mt-14"><summary>沒有連結？搜尋試聽片段（備用，沒廣告）</summary>' +
       '<div class="field mt-14"><label for="song-search">搜尋歌曲</label>' +
       '<div style="display:flex;gap:8px"><input class="input" id="song-search" style="flex:1;min-width:0" ' +
       'placeholder="歌名＋歌手，例如：聖誕星 周杰倫" autocomplete="off">' +
@@ -770,15 +824,15 @@ function editorHTML(d){
       '<input class="input" id="q-start" type="number" inputmode="numeric" min="0" max="3600" aria-label="從第幾秒開始播" value="' + d.snippetStart + '"></div>' +
       '<button type="button" class="btn btn-ghost btn-block mt-14" id="ed-preview">▶ 播片段確認</button>';
   }
-  html += '<div class="field"><label>四個選項（點左邊圖形標記正確答案）</label><div id="opt-edits">';
-  d.options.forEach(function(opt, i){
-    var st = OPTION_STYLES[i];
-    html += '<div class="opt-edit"><button type="button" class="opt-mark' + (d.correctIndex === i ? " on" : "") +
-      '" style="background:' + st.bg + '" data-mark="' + i + '" aria-pressed="' + (d.correctIndex === i) +
-      '" aria-label="把選項 ' + st.label + ' 設為正確答案">' + (d.correctIndex === i ? "✓" : st.shape) + "</button>" +
-      '<input class="input" data-opt="' + i + '" value="' + esc(opt) + '" maxlength="120" placeholder="選項 ' + st.label + '" aria-label="選項 ' + st.label + '"></div>';
-  });
-  html += "</div></div>" +
+  if (d.kind === "text"){
+    html += '<div class="field"><label for="q-answer">正確答案（玩家打字作答，作答時不會顯示）</label>' +
+      '<input class="input" id="q-answer" value="' + esc(d.answer) + '" placeholder="例如：Thank God It\'s Friday"></div>';
+  }
+  html += '<div class="field"><label for="q-aliases">也算答對的寫法（可留空，用、分隔）</label>' +
+    '<input class="input" id="q-aliases" value="' + esc(d.aliasesText) + '" placeholder="' +
+    (d.kind === "song" ? "例如：英文歌名、簡稱" : "例如：縮寫、另一種講法") + '">' +
+    '<p class="small dim mt-8" style="line-height:1.65">判分會忽略大小寫、空白和標點，打「歌手＋歌名」也算對。' +
+    "打錯字的，公布答案後你可以在主持畫面按「改判答對」。</p></div>" +
     '<div class="field"><label for="q-explain">公布答案時顯示的說明（可留空）</label>' +
     '<input class="input" id="q-explain" value="' + esc(d.explanation) + '" placeholder="例如：這是店裡每天打烊放的歌"></div>';
   if (editorError) html += '<p class="error" role="alert">' + esc(editorError) + "</p>";
@@ -790,9 +844,9 @@ function readDraftFromForm(){
   if (!d) return null;
   d.prompt = document.getElementById("q-prompt").value;
   d.explanation = document.getElementById("q-explain").value;
-  document.querySelectorAll("[data-opt]").forEach(function(inp){
-    d.options[Number(inp.getAttribute("data-opt"))] = inp.value;
-  });
+  d.aliasesText = document.getElementById("q-aliases").value;
+  if (d.kind === "text") d.answer = document.getElementById("q-answer").value;
+  else d.answer = d.prompt;
   if (d.kind === "song"){
     d.artist = document.getElementById("q-artist").value;
     d.snippetStart = Math.max(0, Math.min(3600, Number(document.getElementById("q-start").value) || 0));
@@ -813,12 +867,12 @@ function applyLinkToDraft(d, linkText){
   }
   var ytId = parseYouTubeId(linkText);
   if (ytId){
-    d.youtubeId = ytId; d.previewUrl = ""; d.deezerId = 0;
+    d.youtubeId = ytId; d.previewUrl = ""; d.deezerId = 0; d.localFile = false; d.fileName = "";
     var t = parseLinkStart(linkText);
     if (t != null) d.snippetStart = t;
     d.linkNote = "✓ 已抓到 YouTube 影片，按下面「播片段確認」聽聽看。";
   } else if (/^https?:\/\//i.test(linkText)){
-    d.youtubeId = ""; d.previewUrl = linkText; d.deezerId = 0;
+    d.youtubeId = ""; d.previewUrl = linkText; d.deezerId = 0; d.localFile = false; d.fileName = "";
     d.linkNote = "✓ 已抓到音檔連結，按下面「播片段確認」聽聽看。";
   } else {
     d.youtubeId = "";
@@ -829,15 +883,6 @@ function bindEditor(){
   var d = editingDraft;
   document.getElementById("ed-cancel").addEventListener("click", function(){
     stopAudio(); editingDraft = null; editorError = ""; searchTracks = []; showHostSetup();
-  });
-  document.querySelectorAll("[data-mark]").forEach(function(btn){
-    btn.addEventListener("click", function(){
-      readDraftFromForm();
-      editingDraft.correctIndex = Number(btn.getAttribute("data-mark"));
-      showHostSetup();
-      var ed = document.getElementById("editor");
-      if (ed) ed.scrollIntoView({ block:"start" });
-    });
   });
   if (d.kind === "song"){
     function applyLink(){
@@ -850,8 +895,7 @@ function bindEditor(){
         var title = cleanVideoTitle(info.title);
         if (!editingDraft.prompt.trim()){
           editingDraft.prompt = title;
-          if (!editingDraft.options[editingDraft.correctIndex].trim())
-            editingDraft.options[editingDraft.correctIndex] = title;
+          editingDraft.answer = title;
         }
         if (!editingDraft.artist.trim()) editingDraft.artist = info.author;
         editingDraft.linkNote = "✓ 抓到了：「" + info.title + "」歌名欄已帶入，記得改成正確歌名，再播片段確認。";
@@ -869,6 +913,25 @@ function bindEditor(){
     document.getElementById("q-link-btn").addEventListener("click", applyLink);
     document.getElementById("q-link").addEventListener("paste", function(){
       setTimeout(applyLink, 60); // 貼上後自動抓，不用再按按鈕
+    });
+    document.getElementById("q-file").addEventListener("change", function(e){
+      var file = e.target.files && e.target.files[0];
+      if (!file) return;
+      readDraftFromForm();
+      if (editingDraft.previewUrl && editingDraft.previewUrl.indexOf("blob:") === 0){
+        try{ URL.revokeObjectURL(editingDraft.previewUrl); }catch(err){}
+      }
+      editingDraft.previewUrl = URL.createObjectURL(file);
+      editingDraft.youtubeId = ""; editingDraft.deezerId = 0;
+      editingDraft.sourceUrl = ""; editingDraft.localFile = true;
+      editingDraft.fileName = file.name;
+      if (!editingDraft.prompt.trim()){
+        var base = file.name.replace(/\.[^.]+$/, "").trim();
+        editingDraft.prompt = base; editingDraft.answer = base;
+      }
+      editingDraft.linkNote = "✓ 已用本機音檔「" + file.name + "」（沒廣告），按下面「播片段確認」聽聽看。";
+      editorError = "";
+      showHostSetup(); scrollEditor();
     });
     var searchBtn = document.getElementById("song-search-btn");
     var searchInput = document.getElementById("song-search");
@@ -915,19 +978,23 @@ function bindEditor(){
       editorError = cur.kind === "song" ? "先貼連結抓歌，或自己填歌名。" : "題目不能空白。";
       showHostSetup(); return;
     }
-    if (cur.options.some(function(o){ return !o.trim(); })){
-      editorError = "四個選項都要填。"; showHostSetup(); return;
+    if (!cur.answer.trim()){
+      editorError = cur.kind === "song" ? "歌名就是正解，先填歌名。" : "正確答案不能空白。";
+      showHostSetup(); return;
     }
     if (cur.kind === "song" && !hasPlayable(cur)){
-      editorError = "歌曲題需要連結：貼 YouTube 或音檔連結，按「抓這首」後再儲存。"; showHostSetup(); return;
+      editorError = "歌曲題需要音源：貼連結按「抓這首」、上傳音檔，或搜尋試聽片段選一首。"; showHostSetup(); return;
     }
+    var aliases = cur.aliasesText.split(/[,，、;；\n]/).map(function(a){ return a.trim(); })
+      .filter(function(a){ return a && a !== cur.answer.trim(); });
     var saved = { id: cur.id || uid(), kind: cur.kind, prompt: cur.prompt.trim(),
       artist: cur.artist.trim(), previewUrl: cur.previewUrl, deezerId: cur.deezerId || 0,
       youtubeId: cur.youtubeId || "", sourceUrl: cur.sourceUrl || "",
+      localFile: !!cur.localFile, fileName: cur.fileName || "",
       previewFetchedAt: cur.previewFetchedAt || 0,
       snippetStart: cur.snippetStart, snippetSeconds: cur.snippetSeconds,
-      options: cur.options.map(function(o){ return o.trim(); }),
-      correctIndex: cur.correctIndex, explanation: cur.explanation.trim(),
+      answer: cur.answer.trim(), aliases: aliases,
+      explanation: cur.explanation.trim(),
       enabled: cur.enabled !== false };
     var idx = bank.findIndex(function(q){ return q.id === saved.id; });
     if (idx >= 0) bank[idx] = saved; else bank.push(saved);
@@ -979,8 +1046,9 @@ function renderTracks(){
       editingDraft.previewUrl = t.previewUrl;
       editingDraft.deezerId = t.deezerId || 0;
       editingDraft.youtubeId = ""; editingDraft.sourceUrl = ""; editingDraft.linkNote = "";
+      editingDraft.localFile = false; editingDraft.fileName = "";
       editingDraft.previewFetchedAt = Date.now();
-      editingDraft.options[editingDraft.correctIndex] = title;
+      editingDraft.answer = title;
       showHostSetup();
       var ed = document.getElementById("editor");
       if (ed) ed.scrollIntoView({ block:"start" });
@@ -1133,11 +1201,11 @@ function playQuestionAudio(q, seconds, onChange, onError){
     playAudio(q.previewUrl, q.snippetStart, seconds, onChange, onError);
   });
 }
-function shuffledQuestion(kind, prompt, artist, previewUrl, correct, distractors, explanation, deezerId){
-  var options = shuffle([correct].concat(distractors));
+function sampleQuestion(kind, prompt, artist, previewUrl, answer, aliases, explanation, deezerId){
   return { id: uid(), kind:kind, prompt:prompt, artist:artist || "", previewUrl:previewUrl || "",
-    deezerId: deezerId || 0, youtubeId:"", sourceUrl:"", previewFetchedAt: Date.now(),
-    snippetStart:0, snippetSeconds:8, options:options, correctIndex:options.indexOf(correct),
+    deezerId: deezerId || 0, youtubeId:"", sourceUrl:"", localFile:false, fileName:"",
+    previewFetchedAt: Date.now(),
+    snippetStart:0, snippetSeconds:8, answer:answer, aliases:aliases || [],
     explanation:explanation || "", enabled:true };
 }
 function addSamples(){
@@ -1145,8 +1213,8 @@ function addSamples(){
   if (btn){ btn.disabled = true; btn.textContent = "加入範例中…"; }
   var samples = [
     { term:"All I Want for Christmas Is You Mariah Carey", match:"All I Want for Christmas",
-      distractors:["Last Christmas","Jingle Bell Rock","Santa Tell Me"] },
-    { term:"聖誕星 周杰倫", match:"聖誕星", distractors:["等你下課","Mojito","告白氣球"] }
+      aliases:["All I Want for Christmas Is You"] },
+    { term:"聖誕星 周杰倫", match:"聖誕星", aliases:[] }
   ];
   var added = 0;
   var chain = Promise.resolve();
@@ -1157,15 +1225,15 @@ function addSamples(){
         if (!track) return;
         var title = track.trackName.replace(/\s*\(feat\..*\)\s*/i, "").trim();
         if (!hasCJK(title) && hasCJK(s.match)) title = s.match;
-        bank.push(shuffledQuestion("song", title, track.artistName, track.previewUrl, title,
-          s.distractors, "範例題，正式玩之前記得刪掉或換成你自己的歌。", track.deezerId));
+        bank.push(sampleQuestion("song", title, track.artistName, track.previewUrl, title,
+          s.aliases, "範例題，正式玩之前記得刪掉或換成你自己的歌。", track.deezerId));
         added++;
       }).catch(function(){});
     });
   });
   chain.then(function(){
-    bank.push(shuffledQuestion("text", "（範例文字題）傳說中聖誕老人的工廠在哪裡？", "", "",
-      "北極", ["南極","格陵蘭","芬蘭"], "範例題，之後換成你的 TGI Fridays 文字題。"));
+    bank.push(sampleQuestion("text", "（範例文字題）傳說中聖誕老人的工廠在哪裡？", "", "",
+      "北極", [], "範例題，之後換成你的 TGI Fridays 文字題。"));
     added++;
     hostSetupError = added < 3 ? "有範例歌搜尋不到，只加了加得到的（共 " + added + " 題）。自己的歌直接貼 YouTube 連結新增就好。" : "";
     showHostSetup();
@@ -1186,16 +1254,23 @@ function hostCreateRoom(){
   var questions = bank.filter(function(q){ return q.enabled; }).map(function(q){
     return { kind:q.kind, prompt:q.prompt, artist:q.artist, previewUrl:q.previewUrl,
       deezerId:q.deezerId || 0, youtubeId:q.youtubeId || "", sourceUrl:q.sourceUrl || "",
+      localFile:!!q.localFile, fileName:q.fileName || "",
       previewFetchedAt:q.previewFetchedAt || 0,
       snippetStart:q.snippetStart, snippetSeconds:q.snippetSeconds,
-      options:q.options.slice(), correctIndex:q.correctIndex, explanation:q.explanation };
+      answer:q.answer || q.prompt, aliases:(q.aliases || []).slice(),
+      explanation:q.explanation };
   });
+  if (questions.some(function(q){ return q.kind === "song" && !hasPlayable(q); })){
+    hostSetupError = "有歌曲題還沒有可播的音檔，點編輯補上（本機音檔要重新上傳）再開房。";
+    showHostSetup(); return;
+  }
   // Deezer 試聽連結會過期，開房時先全部換新，出題時就不必等
   questions.forEach(function(q){ if (q.deezerId) refreshDeezerPreview(q); });
   if (questions.length === 0) return;
   host = { peer:null, code:"", status:"lobby", questions:questions, currentIndex:-1,
-    questionStartedAt:0, players:new Map(), conns:new Map(), answers:new Map(),
-    scored:false, botTimers:[], tickTimer:null, error:"", ready:false, closing:false };
+    questionStartedAt:0, deadlineAt:0, preState:null,
+    players:new Map(), conns:new Map(), answers:new Map(),
+    botTimers:[], tickTimer:null, error:"", ready:false, closing:false };
   view = "hostRoom";
   renderHostRoom();
   hostTryOpenPeer(0);
@@ -1298,27 +1373,90 @@ function hostHandleAnswer(conn, msg){
   var token = null;
   host.conns.forEach(function(c, tk){ if (c === conn) token = tk; });
   if (!token) return;
-  hostRecordAnswer(token, Number(msg.choiceIndex));
+  hostRecordAnswer(token, String(msg.text || ""));
 }
-function hostRecordAnswer(token, choiceIndex){
+function hostRecordAnswer(token, text){
   if (!host || host.status !== "question") return;
   var player = host.players.get(token);
   var q = host.questions[host.currentIndex];
-  if (!player || !q) return;
-  if (choiceIndex < 0 || choiceIndex > 3 || host.answers.has(token)) return;
-  var windowMs = hostSettings.answerSeconds * 1000;
+  var clean = String(text || "").trim().slice(0, 60);
+  if (!player || !q || !clean) return;
+  var windowMs = Math.max(1000, host.deadlineAt - host.questionStartedAt);
   var elapsed = Math.min(windowMs, Math.max(0, Date.now() - host.questionStartedAt));
-  var correct = choiceIndex === q.correctIndex;
-  var points = 0;
-  if (correct){
-    points = 500 + Math.round(500 * (1 - elapsed / windowMs)) + Math.min(player.streak, 3) * 100;
-    var isLast = host.currentIndex === host.questions.length - 1;
-    if (isLast && hostSettings.doubleLast) points *= 2;
-  }
-  host.answers.set(token, { choiceIndex:choiceIndex, correct:correct, points:points, elapsedMs:elapsed });
+  host.answers.set(token, { text:clean, autoCorrect:isCorrectAnswer(clean, q),
+    override:null, correct:false, points:0, elapsedMs:elapsed });
   hostBroadcast();
   if (view === "hostRoom") renderHostRoom();
   if (host.answers.size >= host.players.size) hostReveal();
+}
+/* 計分可重算：從出題前的分數快照重新算，主持人改判錯字時整題重算（含最快答對獎勵） */
+function hostApplyScoring(){
+  if (!host || !host.preState) return;
+  var q = host.questions[host.currentIndex];
+  var windowMs = Math.max(1000, host.deadlineAt - host.questionStartedAt);
+  var isLast = host.currentIndex === host.questions.length - 1;
+  host.players.forEach(function(p, token){
+    var pre = host.preState.get(token);
+    if (!pre){
+      pre = { score:p.score, correctCount:p.correctCount, streak:p.streak, totalTimeMs:p.totalTimeMs };
+      host.preState.set(token, pre);
+    }
+    p.score = pre.score; p.correctCount = pre.correctCount;
+    p.streak = pre.streak; p.totalTimeMs = pre.totalTimeMs;
+  });
+  var correctOnes = [];
+  host.answers.forEach(function(a, token){
+    a.correct = a.override != null ? a.override : a.autoCorrect;
+    a.points = 0;
+    if (a.correct){
+      var pre = host.preState.get(token);
+      var streak = pre ? pre.streak : 0;
+      a.points = 500 + Math.round(500 * (1 - Math.min(a.elapsedMs, windowMs) / windowMs)) +
+        Math.min(streak, 3) * 100;
+      if (isLast && hostSettings.doubleLast) a.points *= 2;
+      correctOnes.push({ a:a, token:token });
+    }
+  });
+  correctOnes.sort(function(x, y){ return x.a.elapsedMs - y.a.elapsedMs; });
+  if (correctOnes[0]) correctOnes[0].a.points += 200; // 最快答對搶答獎勵
+  host.players.forEach(function(p, token){
+    var a = host.answers.get(token);
+    var isCorrect = !!(a && a.correct);
+    p.score += a ? a.points : 0;
+    p.correctCount += isCorrect ? 1 : 0;
+    p.totalTimeMs += a ? a.elapsedMs : windowMs;
+    p.streak = isCorrect ? p.streak + 1 : 0;
+  });
+}
+function hostFlipAnswer(token){
+  if (!host || host.status !== "reveal") return;
+  var a = host.answers.get(token);
+  if (!a) return;
+  a.override = !(a.override != null ? a.override : a.autoCorrect);
+  hostApplyScoring();
+  hostBroadcast();
+  renderHostRoom();
+}
+function hostExtend(){
+  if (!host || host.status !== "question") return;
+  host.deadlineAt += 10000;
+  hostBroadcast();
+  renderHostRoom();
+}
+function hostAnswerRows(){
+  var rows = [];
+  host.players.forEach(function(p, token){
+    var a = host.answers.get(token);
+    rows.push({ token:token, nickname:p.nickname, emoji:p.emoji,
+      text:a ? a.text : "", answered:!!a,
+      correct:a ? (a.override != null ? a.override : a.autoCorrect) : false,
+      points:a ? a.points : 0, elapsedMs:a ? a.elapsedMs : Infinity });
+  });
+  rows.sort(function(x, y){
+    return (y.correct - x.correct) || (x.elapsedMs - y.elapsedMs) ||
+      (x.nickname < y.nickname ? -1 : 1);
+  });
+  return rows;
 }
 function hostRanked(){
   return Array.from(host.players.values()).sort(function(a, b){
@@ -1333,8 +1471,10 @@ function hostSnapshotFor(token){
   var ranked = hostRanked();
   var q = host.currentIndex >= 0 ? host.questions[host.currentIndex] : null;
   var revealed = host.status === "reveal" || host.status === "finished";
-  var distribution = [0,0,0,0];
-  host.answers.forEach(function(a){ distribution[a.choiceIndex]++; });
+  var answerRows = revealed ? hostAnswerRows().map(function(r){
+    return { nickname:r.nickname, emoji:r.emoji, text:r.text,
+      answered:r.answered, correct:r.correct, points:r.points };
+  }) : null;
   var me = null;
   var player = token ? host.players.get(token) : null;
   if (player){
@@ -1342,26 +1482,29 @@ function hostSnapshotFor(token){
     var myAnswer = host.answers.get(token);
     me = { playerId:player.id, nickname:player.nickname, emoji:player.emoji,
       score:player.score, rank:myRank ? myRank.rank : 0,
-      myChoice: myAnswer ? myAnswer.choiceIndex : -1,
-      myCorrect: revealed && myAnswer ? myAnswer.correct : null,
+      myAnswerText: myAnswer ? myAnswer.text : "",
+      myCorrect: revealed && myAnswer
+        ? (myAnswer.override != null ? myAnswer.override : myAnswer.autoCorrect) : null,
       myPoints: revealed && myAnswer ? myAnswer.points : 0 };
   }
   return { t:"state", code:host.code, status:host.status,
     totalQuestions:host.questions.length, currentIndex:host.currentIndex,
-    answerSeconds:hostSettings.answerSeconds, doubleLast:hostSettings.doubleLast,
+    answerSeconds: host.status === "question"
+      ? Math.max(1, Math.round((host.deadlineAt - host.questionStartedAt) / 1000))
+      : hostSettings.answerSeconds,
+    doubleLast:hostSettings.doubleLast,
     maxPlayers:hostSettings.maxPlayers, playerCount:host.players.size,
     answeredCount:host.answers.size, hostNow:Date.now(),
-    deadlineAt: host.status === "question"
-      ? host.questionStartedAt + hostSettings.answerSeconds * 1000 : null,
+    deadlineAt: host.status === "question" ? host.deadlineAt : null,
     players:ranked,
     question: (q && host.status !== "lobby") ? {
       idx:host.currentIndex, kind:q.kind,
       prompt: q.kind === "song" ? "聽這段旋律，是哪首歌？" : q.prompt,
-      options:q.options, correctIndex: revealed ? q.correctIndex : -1,
+      correctAnswer: revealed ? (q.answer || q.prompt) : "",
       songTitle: revealed && q.kind === "song" ? q.prompt : "",
       artist: revealed ? q.artist : "",
       explanation: revealed ? q.explanation : "",
-      distribution: revealed ? distribution : null
+      answers: answerRows
     } : null,
     me:me };
 }
@@ -1379,8 +1522,13 @@ function hostStartQuestion(idx){
   host.currentIndex = idx;
   host.status = "question";
   host.answers = new Map();
-  host.scored = false;
+  host.preState = new Map();
+  host.players.forEach(function(p, token){
+    host.preState.set(token, { score:p.score, correctCount:p.correctCount,
+      streak:p.streak, totalTimeMs:p.totalTimeMs });
+  });
   host.questionStartedAt = Date.now();
+  host.deadlineAt = host.questionStartedAt + hostSettings.answerSeconds * 1000;
   hostBroadcast();
   renderHostRoom();
   var q = host.questions[idx];
@@ -1391,28 +1539,14 @@ function hostStartQuestion(idx){
   if (host.tickTimer) clearInterval(host.tickTimer);
   host.tickTimer = setInterval(function(){
     if (!host || host.status !== "question"){ clearInterval(host.tickTimer); return; }
-    if (Date.now() >= host.questionStartedAt + hostSettings.answerSeconds * 1000) hostReveal();
+    if (Date.now() >= host.deadlineAt) hostReveal();
   }, 250);
 }
 function hostReveal(){
   if (!host || host.status !== "question") return;
   if (host.tickTimer){ clearInterval(host.tickTimer); host.tickTimer = null; }
   host.botTimers.forEach(clearTimeout); host.botTimers = [];
-  if (!host.scored){
-    host.scored = true;
-    var correctOnes = [];
-    host.answers.forEach(function(a, token){ if (a.correct) correctOnes.push({ a:a, token:token }); });
-    correctOnes.sort(function(x, y){ return x.a.elapsedMs - y.a.elapsedMs; });
-    if (correctOnes[0]) correctOnes[0].a.points += 200; // 最快答對搶答獎勵
-    host.players.forEach(function(p, token){
-      var a = host.answers.get(token);
-      var isCorrect = !!(a && a.correct);
-      p.score += a ? a.points : 0;
-      p.correctCount += isCorrect ? 1 : 0;
-      p.totalTimeMs += a ? a.elapsedMs : hostSettings.answerSeconds * 1000;
-      p.streak = isCorrect ? p.streak + 1 : 0;
-    });
-  }
+  hostApplyScoring();
   host.status = "reveal";
   hostBroadcast();
   renderHostRoom();
@@ -1499,8 +1633,8 @@ function hostScheduleBots(){
     var delay = 1200 + Math.random() * Math.min(9000, hostSettings.answerSeconds * 700);
     var timer = setTimeout(function(){
       if (!host || host.status !== "question") return;
-      var choice = Math.random() < 0.65 ? q.correctIndex : Math.floor(Math.random() * 4);
-      hostRecordAnswer(token, choice);
+      var text = Math.random() < 0.65 ? (q.answer || q.prompt) : "想不起來";
+      hostRecordAnswer(token, text);
     }, delay);
     host.botTimers.push(timer);
   });
@@ -1558,7 +1692,6 @@ function renderHostRoom(){
   }
 
   if ((host.status === "question" || host.status === "reveal") && q){
-    var snap = hostSnapshotFor(null);
     html += '<div class="mt-20">';
     if (host.status === "question") html += countdownHTML();
     html += '<div class="center mt-20">';
@@ -1581,20 +1714,31 @@ function renderHostRoom(){
       html += '<p class="notice mt-14" style="max-width:560px;margin-left:auto;margin-right:auto">' + esc(q.explanation) + "</p>";
     }
     html += "</div>";
-    html += optionsHTML(q.options, host.status === "reveal" ? q.correctIndex : -1,
-      host.status === "reveal" ? snap.question.distribution : null, -1, false);
+    if (host.status === "reveal"){
+      html += '<div class="center mt-20"><p class="dim" style="font-weight:700">正確答案</p>' +
+        '<p class="correct-answer">' + esc(q.answer || q.prompt) + "</p>" +
+        ((q.aliases && q.aliases.length)
+          ? '<p class="small dim mt-8">也算對：' + esc(q.aliases.join("、")) + "</p>" : "") +
+        "</div>" +
+        '<h3 class="mt-28">大家的答案</h3>' +
+        '<p class="small dim mt-8">打錯字但意思對的，按「改判答對」分數會馬上重算。</p>' +
+        answersListHTML(hostAnswerRows(), true);
+    } else {
+      html += '<p class="center dim mt-20" style="font-weight:700">玩家正在手機上打字作答…</p>';
+    }
     if (q.kind === "song") html += '<p class="error hidden" id="host-audio-error" role="alert"></p>';
     if (host.status === "question"){
       html += '<p class="center mt-20" style="font-size:1.1rem;font-weight:900">已作答 ' +
         '<span class="gold">' + host.answers.size + "/" + host.players.size + "</span> 人</p>" +
-        '<div class="grid-2 mt-14">';
+        '<div class="mt-14" style="display:flex;gap:12px;flex-wrap:wrap">';
       if (q.kind === "song"){
-        html += '<button type="button" class="btn btn-ghost" id="host-audio-btn" data-play-label="🔁 再播一次片段">' +
+        html += '<button type="button" class="btn btn-ghost" style="flex:1;min-width:150px" id="host-audio-btn" data-play-label="🔁 再播一次片段">' +
           (audioPlaying ? "⏹ 停" : "🔁 再播一次片段") + "</button>";
-      } else {
-        html += "<span></span>";
       }
-      html += '<button type="button" class="btn btn-gold" id="host-reveal">直接公布答案</button></div>';
+      html += '<button type="button" class="btn btn-ghost" style="flex:1;min-width:130px" id="host-extend">⏱ 延長 10 秒</button>' +
+        '<button type="button" class="btn btn-gold" style="flex:1;min-width:150px" id="host-reveal">直接公布答案</button></div>' +
+        (q.kind === "song" && q.youtubeId
+          ? '<p class="small dim center mt-8">YouTube 跳廣告吃掉時間的話，按「延長 10 秒」補給大家。</p>' : "");
     }
     if (host.status === "reveal"){
       html += '<h3 class="mt-28 mb-12">目前排行</h3>' + leaderboardHTML(ranked, null, 10) +
@@ -1620,8 +1764,8 @@ function renderHostRoom(){
 
   render(html);
   if (host.status === "question"){
-    startCountdown(host.questionStartedAt + hostSettings.answerSeconds * 1000,
-      hostSettings.answerSeconds, 0);
+    startCountdown(host.deadlineAt,
+      Math.max(1, Math.round((host.deadlineAt - host.questionStartedAt) / 1000)), 0);
   } else {
     stopCountdown();
   }
@@ -1636,6 +1780,11 @@ function bindHostRoom(){
   if (close) close.addEventListener("click", hostCloseRoom);
   var reveal = document.getElementById("host-reveal");
   if (reveal) reveal.addEventListener("click", hostReveal);
+  var extend = document.getElementById("host-extend");
+  if (extend) extend.addEventListener("click", hostExtend);
+  document.querySelectorAll("[data-flip]").forEach(function(btn){
+    btn.addEventListener("click", function(){ hostFlipAnswer(btn.getAttribute("data-flip")); });
+  });
   var next = document.getElementById("host-next");
   if (next) next.addEventListener("click", hostNext);
   var reset = document.getElementById("host-reset");
@@ -1713,7 +1862,7 @@ function playerJoin(){
   var token = (player && player.code === code && player.nickname === nickname)
     ? player.token : uid();
   player = { peer:null, conn:null, code:code, nickname:nickname, emoji:joinDraft.emoji,
-    token:token, state:null, error:"", connecting:true, picked:null, joinTimer:null, joinFailed:false };
+    token:token, state:null, error:"", connecting:true, submitted:null, draft:null, joinTimer:null, joinFailed:false };
   view = "playerRoom";
   renderPlayerRoom();
   var peer = new Peer({ debug: 0 });
@@ -1775,9 +1924,17 @@ function playerOnMessage(msg){
     player.error = msg.message || "加入失敗。";
     renderPlayerRoom();
   } else if (msg.t === "state"){
+    var prevQ = player.state && player.state.question;
     player.state = msg;
     player.connecting = false;
     if (msg.me) player.nickname = msg.me.nickname;
+    var input = document.getElementById("answer-input");
+    if (input && document.activeElement === input && msg.status === "question" &&
+        msg.question && prevQ && prevQ.idx === msg.question.idx){
+      var countEl = document.getElementById("answered-count");
+      if (countEl) countEl.textContent = msg.answeredCount + "/" + msg.playerCount + " 人已答";
+      return; // 正在打字，不要重畫畫面把字吃掉
+    }
     renderPlayerRoom();
   } else if (msg.t === "kicked"){
     player.kicked = true;
@@ -1793,12 +1950,14 @@ function playerOnMessage(msg){
     renderPlayerRoom();
   }
 }
-function playerAnswer(choiceIndex){
+function playerAnswer(text){
   if (!player || !player.conn || !player.state) return;
   var q = player.state.question;
-  if (!q) return;
-  player.picked = { idx:q.idx, choice:choiceIndex };
-  try{ player.conn.send({ t:"answer", choiceIndex:choiceIndex }); }catch(e){}
+  var clean = String(text || "").trim();
+  if (!q || !clean) return;
+  player.submitted = { idx:q.idx, text:clean };
+  player.draft = { idx:q.idx, text:clean };
+  try{ player.conn.send({ t:"answer", text:clean }); }catch(e){}
   renderPlayerRoom();
 }
 function playerLeave(){
@@ -1863,8 +2022,9 @@ function renderPlayerRoom(){
   if ((state.status === "question" || state.status === "reveal") && state.question){
     var q = state.question;
     var isLast = state.currentIndex === state.totalQuestions - 1;
-    var myChoice = me.myChoice >= 0 ? me.myChoice
-      : (player.picked && player.picked.idx === q.idx ? player.picked.choice : -1);
+    var myText = me.myAnswerText ||
+      (player.submitted && player.submitted.idx === q.idx ? player.submitted.text : "");
+    var draftText = (player.draft && player.draft.idx === q.idx) ? player.draft.text : myText;
     html += '<div class="mt-20"><p class="center dim" style="font-weight:700">第 ' + (q.idx + 1) + "/" +
       state.totalQuestions + " 題" +
       (isLast && state.doubleLast ? '<span class="badge">最後一題 · 分數加倍！</span>' : "") + "</p>";
@@ -1876,15 +2036,16 @@ function renderPlayerRoom(){
       if (me.myCorrect === true){
         html += '<p style="font-size:2.2rem;font-weight:900" class="gold">🎉 答對了！</p>' +
           '<p class="mt-8" style="font-size:1.3rem;font-weight:900">+' + me.myPoints + " 分</p>";
-      } else if (me.myChoice >= 0){
+      } else if (myText){
         html += '<p style="font-size:2.2rem;font-weight:900">😅 答錯了</p>';
       } else {
         html += '<p style="font-size:2.2rem;font-weight:900">⏰ 沒答到</p>';
       }
-      if (q.kind === "song" && q.songTitle){
-        html += '<p class="mt-14" style="font-size:1.15rem;font-weight:900">' + esc(q.songTitle) +
-          (q.artist ? ' <span class="dim" style="font-weight:400">— ' + esc(q.artist) + "</span>" : "") + "</p>";
-      }
+      html += '<p class="dim mt-14" style="font-weight:700">正確答案</p>' +
+        '<p class="correct-answer">' + esc(q.correctAnswer) + "</p>" +
+        (q.kind === "song" && q.artist
+          ? '<p class="dim mt-8">' + esc(q.artist) + "</p>" : "") +
+        (myText ? '<p class="mt-14">你打的：<strong>' + esc(myText) + "</strong></p>" : "");
       if (q.explanation){
         html += '<p class="notice mt-14" style="max-width:460px;margin-left:auto;margin-right:auto">' + esc(q.explanation) + "</p>";
       }
@@ -1900,12 +2061,21 @@ function renderPlayerRoom(){
       }
       html += "</div>";
     }
-    var clickable = state.status === "question" && myChoice < 0;
-    html += optionsHTML(q.options, q.correctIndex,
-      state.status === "reveal" ? q.distribution : null, myChoice, clickable);
-    if (state.status === "question" && myChoice >= 0){
-      html += '<p class="center dim mt-20" style="font-weight:700">✓ 已作答，等其他人…（' +
-        state.answeredCount + "/" + state.playerCount + " 人已答）</p>";
+    if (state.status === "question"){
+      html += '<form id="answer-form" class="mt-24">' +
+        '<label for="answer-input" style="font-weight:900;display:block;margin-bottom:8px">' +
+        (q.kind === "song" ? "打出歌名" : "打出你的答案") + "</label>" +
+        '<input class="input" id="answer-input" autocomplete="off" maxlength="60" ' +
+        'placeholder="' + (q.kind === "song" ? "例如：聖誕星" : "打好按送出") + '" value="' + esc(draftText) + '">' +
+        '<button type="submit" class="btn btn-red btn-big btn-block mt-14" id="answer-submit">' +
+        (myText ? "修改答案" : "送出答案") + "</button>" +
+        '<p class="small dim center mt-8">時間到之前可以改，越早送出分數越高。打錯字主持人公布後可改判。</p></form>' +
+        '<p class="center dim mt-14" style="font-weight:700">' +
+        (myText ? "✓ 已作答：" + esc(myText) + "　" : "") +
+        '<span id="answered-count">' + state.answeredCount + "/" + state.playerCount + " 人已答</span></p>";
+    }
+    if (state.status === "reveal" && q.answers && q.answers.length){
+      html += '<h3 class="mt-28">大家的答案</h3>' + answersListHTML(q.answers, false);
     }
     if (state.status === "reveal"){
       html += '<h3 class="mt-28 mb-12">目前排行</h3>' +
@@ -1941,11 +2111,18 @@ function bindPlayerRoom(){
     joinDraft.emoji = player.emoji;
     playerJoin();
   });
-  document.querySelectorAll("[data-answer]").forEach(function(btn){
-    btn.addEventListener("click", function(){
-      playerAnswer(Number(btn.getAttribute("data-answer")));
+  var form = document.getElementById("answer-form");
+  if (form){
+    var answerInput = document.getElementById("answer-input");
+    answerInput.addEventListener("input", function(){
+      var q = player.state && player.state.question;
+      if (q) player.draft = { idx:q.idx, text:answerInput.value };
     });
-  });
+    form.addEventListener("submit", function(e){
+      e.preventDefault();
+      playerAnswer(answerInput.value);
+    });
+  }
   var copyBtn = document.querySelector("[data-copy-ranking]");
   if (copyBtn) copyBtn.addEventListener("click", function(){
     if (player && player.state) copyRanking(player.state.players, copyBtn);
