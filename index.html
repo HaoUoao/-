@@ -672,7 +672,7 @@ function bindEditor(){
         searchTracks = tracks;
         renderTracks();
         if (tracks.length === 0){
-          setHTML("track-list", '<p class="small dim">搜不到，換個關鍵字試試（歌名＋歌手）。</p>');
+          setHTML("track-list", '<p class="small dim">還是搜不到，換個寫法試試：只打歌名、或歌名加歌手英文名。</p>');
         }
       }).catch(function(){
         setHTML("track-list", '<p class="small" style="color:#ff9d97">搜尋失敗，檢查網路後再試一次。</p>');
@@ -726,7 +726,7 @@ function renderTracks(){
   var d = editingDraft;
   var html = "";
   if (searchTracks.length && searchTracks[0].source === "deezer"){
-    html += '<p class="small dim" style="margin:0 0 8px;line-height:1.6">這台裝置連不上 Apple 搜尋，已改用 Deezer 結果。' +
+    html += '<p class="small dim" style="margin:0 0 8px;line-height:1.6">Apple 搜不到這首，改顯示 Deezer 結果。' +
       "中文歌的歌名可能顯示英文，選好後歌名欄會先帶你搜尋打的中文，可以再自己改。</p>";
   }
   html += '<div style="display:grid;gap:8px">';
@@ -770,22 +770,81 @@ function renderTracks(){
     });
   });
 }
-/* 歌曲搜尋：先用 Apple（中文歌名準、試聽連結不會過期）。
-   但 Apple 會把 iPhone/iPad 的搜尋請求轉去 musics://，fetch 直接失敗，
-   所以失敗或搜不到時自動改用 Deezer（JSONP，不受同源限制）。
+/* 歌曲搜尋：主用 Apple（中文歌名準、試聽連結不會過期）。
+   iPhone/iPad 的 Safari 會把 itunes.apple.com 的 fetch 請求轉去 musics:// 直接失敗，
+   所以改用 JSONP（script 載入）打 Apple，不受那個轉址和同源限制影響；
+   JSONP 失敗時再試 fetch，最後才用 Deezer 當備援（Deezer 在台灣地區常回空結果，
+   只能當最後手段）。整串關鍵字搜不到時，自動改用只打歌名（第一個詞）再搜一次。
    Deezer 試聽連結約 15 分鐘過期，題目會記 deezerId，播放前自動換新連結。 */
 function searchSongs(term){
   searchTermUsed = term;
-  return searchItunes(term).then(function(tracks){
+  var terms = [term];
+  var firstWord = term.split(/\s+/).filter(Boolean)[0];
+  if (firstWord && firstWord !== term) terms.push(firstWord);
+  var responded = false;
+  function tryTerm(i){
+    if (i >= terms.length){
+      if (responded) return Promise.resolve([]);
+      throw new Error("all search sources failed");
+    }
+    return searchOneTerm(terms[i]).then(function(tracks){
+      responded = true;
+      if (tracks.length) return rankTracks(tracks, term);
+      return tryTerm(i + 1);
+    }, function(){
+      return tryTerm(i + 1);
+    });
+  }
+  return tryTerm(0);
+}
+function searchOneTerm(term){
+  return searchItunesJsonp(term).then(function(tracks){
     if (tracks.length) return tracks;
     return searchDeezer(term);
   }, function(){
-    return searchDeezer(term);
+    return searchItunesFetch(term).then(function(tracks){
+      if (tracks.length) return tracks;
+      return searchDeezer(term);
+    });
   });
 }
-function searchItunes(term){
-  var url = "https://itunes.apple.com/search?term=" + encodeURIComponent(term) +
-    "&media=music&entity=song&limit=12&country=TW";
+/* 把歌名對得上的排前面（Deezer 搜「歌名 歌手」常把同歌手其他歌排第一），並去掉重複 */
+function rankTracks(tracks, term){
+  var words = term.split(/\s+/).filter(Boolean);
+  var seen = {};
+  var scored = [];
+  tracks.forEach(function(t, i){
+    var key = (t.trackName + "|" + t.artistName).toLowerCase();
+    if (seen[key]) return;
+    seen[key] = true;
+    var score = 0;
+    if (words[0]){
+      if (t.trackName === words[0]) score += 4;
+      else if (t.trackName.indexOf(words[0]) >= 0) score += 2;
+    }
+    if (words[1] && t.artistName.indexOf(words[1]) >= 0) score += 1;
+    scored.push({ t:t, score:score, i:i });
+  });
+  scored.sort(function(a, b){ return (b.score - a.score) || (a.i - b.i); });
+  return scored.map(function(s){ return s.t; }).slice(0, 12);
+}
+function itunesUrl(term){
+  return "https://itunes.apple.com/search?term=" + encodeURIComponent(term) +
+    "&media=music&entity=song&limit=20&country=TW";
+}
+function mapItunes(data){
+  return ((data && data.results) || [])
+    .filter(function(r){ return r.trackName && r.previewUrl; })
+    .map(function(r){
+      return { trackName:r.trackName, artistName:r.artistName || "",
+        collectionName:r.collectionName || "", previewUrl:r.previewUrl,
+        deezerId:0, source:"apple" };
+    });
+}
+function searchItunesJsonp(term){
+  return jsonp(itunesUrl(term), "callback=").then(mapItunes);
+}
+function searchItunesFetch(term){
   var opts = {};
   var timer = null;
   if (typeof AbortController !== "undefined"){
@@ -793,25 +852,18 @@ function searchItunes(term){
     opts.signal = ctrl.signal;
     timer = setTimeout(function(){ ctrl.abort(); }, 8000);
   }
-  return fetch(url, opts).then(function(res){
+  return fetch(itunesUrl(term), opts).then(function(res){
     if (timer) clearTimeout(timer);
     if (!res.ok) throw new Error("search failed");
     return res.json();
-  }).then(function(data){
-    return (data.results || []).filter(function(r){ return r.trackName && r.previewUrl; })
-      .map(function(r){
-        return { trackName:r.trackName, artistName:r.artistName || "",
-          collectionName:r.collectionName || "", previewUrl:r.previewUrl,
-          deezerId:0, source:"apple" };
-      });
-  });
+  }).then(mapItunes);
 }
 var jsonpSeq = 0;
-function jsonp(url){
+function jsonp(url, callbackParam){
   return new Promise(function(resolve, reject){
     var cb = "__jsonpCb" + (++jsonpSeq);
     var script = document.createElement("script");
-    var timer = setTimeout(function(){ cleanup(); reject(new Error("timeout")); }, 12000);
+    var timer = setTimeout(function(){ cleanup(); reject(new Error("timeout")); }, 9000);
     function cleanup(){
       clearTimeout(timer);
       try{ delete window[cb]; }catch(e){ window[cb] = undefined; }
@@ -820,7 +872,7 @@ function jsonp(url){
     window[cb] = function(data){ cleanup(); resolve(data); };
     script.onerror = function(){ cleanup(); reject(new Error("load failed")); };
     script.src = url + (url.indexOf("?") >= 0 ? "&" : "?") +
-      "output=jsonp&callback=" + cb;
+      (callbackParam || "output=jsonp&callback=") + cb;
     document.head.appendChild(script);
   });
 }
